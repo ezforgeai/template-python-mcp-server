@@ -5,7 +5,7 @@ description = "An MCP server built with the ezForge platform"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3.0,<3",
-    "uvicorn[standard]>=0.54.0,<1.0",
+    "uvicorn[standard]>=0.55.0,<1.0",
     "starlette>=1.10.0,<2.0",
     "anyio>=4.16.0",
     "httpx>=0.29.0,<1.0",
