@@ -493,6 +493,32 @@ def _get_bounce_hop_count(request: Request) -> int:
     return parsed if parsed >= 0 else 0
 
 
+_CACHE_STATUS_LOG_MAX_CHARS = 32
+# The DNS name limit: caps the (client-controlled) Host value that is logged.
+_HOSTNAME_LOG_MAX_CHARS = 253
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]")
+
+
+def _sanitize_for_log(value: str, max_chars: int) -> str:
+    """Make a client-controlled value safe to log on one line: replace every
+    character outside printable ASCII (including CR/LF, so a hostile client
+    cannot forge a log line) with `?`, then cap the length.
+    """
+    return _NON_PRINTABLE_ASCII_RE.sub("?", value)[:max_chars]
+
+
+def _get_replay_cache_status(request: Request) -> str | None:
+    """Read the inbound `fly-replay-cache-status` header (set by the Fly proxy
+    on a request it routed from its replay cache, e.g. `hit`), sanitized and
+    truncated to _CACHE_STATUS_LOG_MAX_CHARS so a hostile client cannot flood
+    or forge logs. Returns None when absent or empty.
+    """
+    value = request.headers.get("fly-replay-cache-status")
+    if not value:
+        return None
+    return _sanitize_for_log(value, _CACHE_STATUS_LOG_MAX_CHARS)
+
+
 def _respond_bounce(request: Request, subdomain: str) -> Response:
     """Respond to a transient lookup failure (_FETCH_ERROR) with a
     capped `fly-replay: elsewhere=true` bounce, or a 503 once the request has
@@ -534,6 +560,19 @@ class FlyReplayMiddleware(BaseHTTPMiddleware):  # type: ignore[misc]
         hostname = _get_hostname(request)
         if not hostname:
             return await call_next(request)
+
+        # Make the Fly proxy's replay-cache decision observable: `flyctl logs`
+        # shows only what this process prints. Logged at INFO because server.py
+        # configures the root logger at INFO, so a DEBUG record never reaches
+        # Fly logs. Log the value and hostname only — never the path,
+        # querystring, or other headers.
+        cache_status = _get_replay_cache_status(request)
+        if cache_status is not None:
+            logger.info(
+                "cache-status=%s for %s",
+                cache_status,
+                _sanitize_for_log(hostname, _HOSTNAME_LOG_MAX_CHARS),
+            )
 
         # Request is for this machine's own subdomain — no replay needed.
         if hostname == SERVER_SUBDOMAIN:

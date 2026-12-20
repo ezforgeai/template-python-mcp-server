@@ -28,12 +28,17 @@ ROUTING_TOKEN = "routing-token-secret-value"
 
 
 def make_request(
-    host: str, path: str = "/sse", fly_replay_src: str | None = None
+    host: str,
+    path: str = "/sse",
+    fly_replay_src: str | None = None,
+    cache_status: str | None = None,
 ) -> MagicMock:
     req = MagicMock()
     headers = {"host": host}
     if fly_replay_src is not None:
         headers["fly-replay-src"] = fly_replay_src
+    if cache_status is not None:
+        headers["fly-replay-cache-status"] = cache_status
     req.headers = headers
     req.url.path = path
     return req
@@ -189,6 +194,174 @@ class TestHostMatchesServerSubdomain:
             make_request("abc123.mcp.ezforge.ai:8080"), call_next
         )
 
+        call_next.assert_awaited_once()
+
+
+# ── fly-replay-cache-status logging on the replay target ─────────────────────
+
+
+class TestCacheStatusLogging:
+    """The replay target logs the inbound `fly-replay-cache-status` value so
+    `flyctl logs` can show a cache hit. These drive the real middleware.
+    """
+
+    OWN_HOST = "abc123.mcp.ezforge.ai"
+
+    @staticmethod
+    def _cache_status_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records if "cache-status" in r.getMessage()
+        ]
+
+    async def test_header_present_logs_exactly_one_line_value_only(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(fly_replay, "SERVER_SUBDOMAIN", self.OWN_HOST)
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request(
+            self.OWN_HOST, path="/secret/path?token=abc", cache_status="hit"
+        )
+
+        with caplog.at_level("INFO", logger="fly-replay"):
+            await make_middleware().dispatch(request, call_next)
+
+        lines = self._cache_status_lines(caplog)
+        assert lines == [f"cache-status=hit for {self.OWN_HOST}"]
+        assert "secret" not in caplog.text
+        assert "token" not in caplog.text
+        call_next.assert_awaited_once()
+
+    async def test_header_absent_logs_no_cache_status_line(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(fly_replay, "SERVER_SUBDOMAIN", self.OWN_HOST)
+        call_next = AsyncMock(return_value=Response(status_code=200))
+
+        with caplog.at_level("INFO", logger="fly-replay"):
+            await make_middleware().dispatch(make_request(self.OWN_HOST), call_next)
+
+        assert self._cache_status_lines(caplog) == []
+        call_next.assert_awaited_once()
+
+    async def test_oversized_value_is_truncated(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(fly_replay, "SERVER_SUBDOMAIN", self.OWN_HOST)
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request(self.OWN_HOST, cache_status="x" * 5000)
+
+        with caplog.at_level("INFO", logger="fly-replay"):
+            await make_middleware().dispatch(request, call_next)
+
+        assert self._cache_status_lines(caplog) == [
+            f"cache-status={'x' * 32} for {self.OWN_HOST}"
+        ]
+        assert "x" * 33 not in caplog.text
+
+    async def test_empty_header_logs_no_cache_status_line(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(fly_replay, "SERVER_SUBDOMAIN", self.OWN_HOST)
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request(self.OWN_HOST, cache_status="")
+
+        with caplog.at_level("INFO", logger="fly-replay"):
+            await make_middleware().dispatch(request, call_next)
+
+        assert request.headers["fly-replay-cache-status"] == ""
+        assert self._cache_status_lines(caplog) == []
+        call_next.assert_awaited_once()
+
+    async def test_non_printable_characters_are_replaced(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(fly_replay, "SERVER_SUBDOMAIN", self.OWN_HOST)
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request(
+            self.OWN_HOST, cache_status="hit\r\ncache-status=forged\x00é"
+        )
+
+        with caplog.at_level("INFO", logger="fly-replay"):
+            await make_middleware().dispatch(request, call_next)
+
+        assert self._cache_status_lines(caplog) == [
+            f"cache-status=hit??cache-status=forged?? for {self.OWN_HOST}"
+        ]
+        assert "\r" not in caplog.text
+        assert "\n" not in caplog.text.rstrip("\n")
+
+    async def test_oversized_hostname_is_capped(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        set_platform_env(monkeypatch)
+        long_host = f"{'h' * 1000}.example.com"
+        requests: list[httpx.Request] = []
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request(long_host, cache_status="hit")
+
+        with (
+            caplog.at_level("INFO", logger="fly-replay"),
+            stub_platform(json_handler(requests)),
+        ):
+            await make_middleware().dispatch(request, call_next)
+
+        expected = f"cache-status=hit for {'h' * 253}"
+        assert self._cache_status_lines(caplog) == [expected]
+        assert requests == []
+
+    async def test_logs_before_the_health_shortcut_for_another_subdomain(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        set_platform_env(monkeypatch)
+        requests: list[httpx.Request] = []
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request(
+            "other.mcp.ezforge.ai", path="/health", cache_status="hit"
+        )
+
+        with (
+            caplog.at_level("INFO", logger="fly-replay"),
+            stub_platform(json_handler(requests)),
+        ):
+            await make_middleware().dispatch(request, call_next)
+
+        expected = "cache-status=hit for other.mcp.ezforge.ai"
+        assert self._cache_status_lines(caplog) == [expected]
+        assert requests == []
+        call_next.assert_awaited_once()
+
+    async def test_logs_before_the_lookup_path_for_another_subdomain(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        set_platform_env(monkeypatch)
+        requests: list[httpx.Request] = []
+        call_next = AsyncMock(return_value=Response(status_code=200))
+        request = make_request("other.mcp.ezforge.ai", cache_status="hit")
+
+        with (
+            caplog.at_level("INFO", logger="fly-replay"),
+            stub_platform(json_handler(requests)),
+        ):
+            result = await make_middleware().dispatch(request, call_next)
+
+        assert len(requests) == 1
+        assert result.headers["fly-replay"] == "instance=machine-xyz"
+        call_next.assert_not_awaited()
+        expected = "cache-status=hit for other.mcp.ezforge.ai"
+        assert self._cache_status_lines(caplog) == [expected]
+
+    async def test_logs_nothing_when_server_subdomain_is_unset(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(fly_replay, "SERVER_SUBDOMAIN", "")
+        call_next = AsyncMock(return_value=Response(status_code=200))
+
+        with caplog.at_level("INFO", logger="fly-replay"):
+            await make_middleware().dispatch(
+                make_request(self.OWN_HOST, cache_status="hit"), call_next
+            )
+
+        assert self._cache_status_lines(caplog) == []
         call_next.assert_awaited_once()
 
 
