@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir .
 
 # Copy server source
-COPY server.py ./
+COPY server.py auth.py fly_replay.py ./
 
 # Drop to non-root user for least-privilege execution
 RUN useradd --system --uid 1001 --no-create-home appuser
